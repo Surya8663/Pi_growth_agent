@@ -3,11 +3,7 @@ import json
 
 from typing import TypedDict
 
-from langgraph.graph import (
-    StateGraph,
-    START,
-    END,
-)
+from langgraph.graph import StateGraph, START, END
 
 from backend.app.agents.tool_calling import (
     ToolCallingAgent,
@@ -21,27 +17,24 @@ from backend.app.agents.agent_runner import (
     MAX_PROMPT_LENGTH,
 )
 
-from backend.app.agents.tools import (
-    MerchantTools,
-)
+from backend.app.agents.tools import MerchantTools
 
 from backend.app.agents.agent_evaluation import (
     EVALUATION_CASES,
     evaluate_result,
 )
 
-from backend.app.database.connection import (
-    SessionLocal,
-)
+from backend.app.database.connection import SessionLocal
 
 
 # ==========================================
-# LangGraph state definition
+# Agent state
 # ==========================================
 
 class AgentState(TypedDict):
 
     question: str
+    model_name: str
     history: list[dict]
 
     tool_trace: list[dict]
@@ -51,7 +44,6 @@ class AgentState(TypedDict):
     pending_calls: list[dict]
 
     token_counts: list[int | None]
-
     llm_requests: int
 
     answer: str
@@ -65,6 +57,58 @@ class AgentState(TypedDict):
 class GraphGrowthAgent(ToolCallingAgent):
 
     # ======================================
+    # Initialize reusable agent state
+    # ======================================
+
+    def create_initial_state(
+        self,
+        prompt: str,
+    ) -> AgentState:
+
+        if not isinstance(prompt, str):
+            raise ValueError(
+                "Question must be a string."
+            )
+
+        prompt = prompt.strip()
+
+        if not prompt:
+            raise ValueError(
+                "Question cannot be empty."
+            )
+
+        if len(prompt) > MAX_PROMPT_LENGTH:
+            raise ValueError(
+                "Question exceeds maximum length."
+            )
+
+        return {
+            "question": prompt,
+            "model_name": self.model,
+
+            "history": [
+                {
+                    "type": "user_input",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": prompt,
+                        }
+                    ],
+                }
+            ],
+
+            "tool_trace": [],
+            "tool_cache": {},
+            "seen_call_ids": [],
+            "pending_calls": [],
+            "token_counts": [],
+            "llm_requests": 0,
+            "answer": "",
+            "result": {},
+        }
+
+    # ======================================
     # Node 1: Gemini
     # ======================================
 
@@ -73,9 +117,7 @@ class GraphGrowthAgent(ToolCallingAgent):
         state: AgentState,
     ):
 
-        request_number = (
-            state["llm_requests"] + 1
-        )
+        request_number = state["llm_requests"] + 1
 
         if request_number > MAX_LLM_REQUESTS:
             raise RuntimeError(
@@ -96,14 +138,9 @@ class GraphGrowthAgent(ToolCallingAgent):
                 "to complete successfully."
             )
 
-        calls = self._get_function_calls(
-            response
-        )
+        calls = self._get_function_calls(response)
 
-        if (
-            calls
-            and request_number == MAX_LLM_REQUESTS
-        ):
+        if calls and request_number == MAX_LLM_REQUESTS:
             raise RuntimeError(
                 "Maximum LLM request limit reached."
             )
@@ -114,8 +151,7 @@ class GraphGrowthAgent(ToolCallingAgent):
             )
 
         if (
-            len(state["tool_trace"])
-            + len(calls)
+            len(state["tool_trace"]) + len(calls)
             > MAX_TOTAL_TOOL_CALLS
         ):
             raise RuntimeError(
@@ -174,9 +210,7 @@ class GraphGrowthAgent(ToolCallingAgent):
     # ======================================
 
     @staticmethod
-    def route_after_llm(
-        state: AgentState,
-    ):
+    def route_after_llm(state: AgentState):
 
         if state["pending_calls"]:
             return "tools"
@@ -193,17 +227,9 @@ class GraphGrowthAgent(ToolCallingAgent):
         merchant_tools: MerchantTools,
     ):
 
-        history = list(
-            state["history"]
-        )
-
-        trace = list(
-            state["tool_trace"]
-        )
-
-        cache = dict(
-            state["tool_cache"]
-        )
+        history = list(state["history"])
+        trace = list(state["tool_trace"])
+        cache = dict(state["tool_cache"])
 
         seen_call_ids = set(
             state["seen_call_ids"]
@@ -215,10 +241,7 @@ class GraphGrowthAgent(ToolCallingAgent):
             tool_name = call["name"]
             arguments = call["arguments"]
 
-            if (
-                not call_id
-                or call_id in seen_call_ids
-            ):
+            if not call_id or call_id in seen_call_ids:
                 raise ValueError(
                     "Invalid or duplicate tool call ID."
                 )
@@ -293,9 +316,7 @@ class GraphGrowthAgent(ToolCallingAgent):
             "history": history,
             "tool_trace": trace,
             "tool_cache": cache,
-            "seen_call_ids": sorted(
-                seen_call_ids
-            ),
+            "seen_call_ids": sorted(seen_call_ids),
             "pending_calls": [],
         }
 
@@ -331,21 +352,21 @@ class GraphGrowthAgent(ToolCallingAgent):
 
         result = {
             "status": "completed",
-            "model": self.model,
+            "model": state["model_name"],
             "question": state["question"],
             "answer": state["answer"],
 
-            "llm_requests":
-                state["llm_requests"],
+            "llm_requests": state["llm_requests"],
 
-            "tool_calls":
-                state["tool_trace"],
+            "tool_calls": state["tool_trace"],
 
-            "total_tool_calls":
-                len(state["tool_trace"]),
+            "total_tool_calls": len(
+                state["tool_trace"]
+            ),
 
-            "unique_tool_executions":
-                len(state["tool_cache"]),
+            "unique_tool_executions": len(
+                state["tool_cache"]
+            ),
 
             "cache_hits": sum(
                 call["cache_hit"]
@@ -360,17 +381,16 @@ class GraphGrowthAgent(ToolCallingAgent):
         }
 
     # ======================================
-    # Construct the LangGraph workflow
+    # Construct LangGraph workflow
     # ======================================
 
     def build_graph(
         self,
         merchant_tools: MerchantTools,
+        checkpointer=None,
     ):
 
-        graph = StateGraph(
-            AgentState
-        )
+        graph = StateGraph(AgentState)
 
         def execute_tools(state):
 
@@ -418,10 +438,12 @@ class GraphGrowthAgent(ToolCallingAgent):
             END,
         )
 
-        return graph.compile()
+        return graph.compile(
+            checkpointer=checkpointer,
+        )
 
     # ======================================
-    # Agent entry point
+    # Standard execution without persistence
     # ======================================
 
     def run(
@@ -430,48 +452,9 @@ class GraphGrowthAgent(ToolCallingAgent):
         merchant_tools: MerchantTools,
     ):
 
-        if not isinstance(prompt, str):
-            raise ValueError(
-                "Question must be a string."
-            )
-
-        prompt = prompt.strip()
-
-        if not prompt:
-            raise ValueError(
-                "Question cannot be empty."
-            )
-
-        if len(prompt) > MAX_PROMPT_LENGTH:
-            raise ValueError(
-                "Question exceeds maximum length."
-            )
-
-        initial_state: AgentState = {
-
-            "question": prompt,
-
-            "history": [
-                {
-                    "type": "user_input",
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": prompt,
-                        }
-                    ],
-                }
-            ],
-
-            "tool_trace": [],
-            "tool_cache": {},
-            "seen_call_ids": [],
-            "pending_calls": [],
-            "token_counts": [],
-            "llm_requests": 0,
-            "answer": "",
-            "result": {},
-        }
+        initial_state = self.create_initial_state(
+            prompt
+        )
 
         graph = self.build_graph(
             merchant_tools
@@ -558,13 +541,11 @@ def main():
             )
 
             print(
-                f"Arguments: "
-                f"{call['arguments']}"
+                f"Arguments: {call['arguments']}"
             )
 
             print(
-                f"Cache hit: "
-                f"{call['cache_hit']}"
+                f"Cache hit: {call['cache_hit']}"
             )
 
             print("-" * 50)
@@ -572,18 +553,15 @@ def main():
         print("\nEXECUTION METRICS")
 
         print(
-            f"LLM requests: "
-            f"{result['llm_requests']}"
+            f"LLM requests: {result['llm_requests']}"
         )
 
         print(
-            f"Tool calls: "
-            f"{result['total_tool_calls']}"
+            f"Tool calls: {result['total_tool_calls']}"
         )
 
         print(
-            f"Total tokens: "
-            f"{result['total_tokens']}"
+            f"Total tokens: {result['total_tokens']}"
         )
 
         print(
@@ -591,18 +569,14 @@ def main():
             f"{evaluation['score_pct']}%"
         )
 
-        print(
-            "Graph execution completed."
-        )
+        print("Graph execution completed.")
 
         if not evaluation["passed"]:
             raise SystemExit(1)
 
     except (ValueError, RuntimeError) as exc:
 
-        print(
-            f"Graph execution failed: {exc}"
-        )
+        print(f"Graph execution failed: {exc}")
 
         raise SystemExit(1) from None
 
